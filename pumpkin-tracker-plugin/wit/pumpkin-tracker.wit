@@ -1,0 +1,37 @@
+package strata:pumpkin-tracker@0.1.0;
+
+interface host-state {
+    enum dimension {
+        overworld,
+        nether,
+        end,
+    }
+
+    record player-snapshot {
+        uuid: string,
+        name: string,
+        dimension: dimension,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f64,
+    }
+
+    record world-snapshot {
+        updated-at: s64,
+        world-path: string,
+        seed: s64,
+        players: list<player-snapshot>,
+    }
+
+    /// Returns the current server world and online player state.
+    get-world-snapshot: func() -> world-snapshot;
+}
+
+world pumpkin-tracker {
+    import host-state;
+
+    export on-load: func();
+    export on-tick: func();
+    export on-unload: func();
+}
