@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 DEFAULT_OUTPUT = Path("/tmp/pumpkin_live_state.json")
-DEFAULT_WORLD = "/Users/yuki/foundry/pumpkin-server/world"
+DEFAULT_WORLD = "/Users/yuki/foundry/pumpkin-server/JOIN THIS WORLD"
 DEFAULT_SEED = 1234567890123456789
 
 

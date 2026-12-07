@@ -15,9 +15,11 @@ public struct RegionCoord: Hashable, Sendable, Comparable {
         return lhs.rz < rhs.rz
     }
 
-    /// Parses filenames like `r.0.-1.mca`.
+    /// Parses filenames like `r.0.-1.mca` or `r.0.-1.pump`.
     public static func parse(fileName: String) -> RegionCoord? {
-        guard fileName.hasPrefix("r."), fileName.hasSuffix(".mca") else { return nil }
+        guard fileName.hasPrefix("r."),
+              fileName.hasSuffix(".mca") || fileName.hasSuffix(".pump")
+        else { return nil }
         let parts = fileName.split(separator: ".")
         guard parts.count == 4, let rx = Int(parts[1]), let rz = Int(parts[2]) else { return nil }
         return RegionCoord(rx: rx, rz: rz)

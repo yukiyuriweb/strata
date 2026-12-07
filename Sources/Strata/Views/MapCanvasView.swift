@@ -13,7 +13,21 @@ public struct MapCanvasView: View {
     public var body: some View {
         GeometryReader { geo in
             ZStack {
-                Canvas(opaque: true, rendersAsynchronously: false) { context, size in
+                if store.viewMode == .isometric25D {
+                    MetalIsometricView(
+                        chunkMeshes: store.voxelChunkMeshes,
+                        cacheEpoch: store.voxelCacheEpoch,
+                        meshRevision: store.voxelMeshRevision,
+                        cameraX: store.cameraX,
+                        cameraZ: store.cameraZ,
+                        baseY: Double(min(64, store.sliceMaxY)),
+                        zoom: store.zoom,
+                        rotation: store.isoRotation,
+                        dimension: store.selectedDimension
+                    )
+                }
+
+                Canvas(opaque: store.viewMode == .topDown2D, rendersAsynchronously: false) { context, size in
                     drawMap(in: &context, size: size)
                 }
                 .onAppear {
@@ -21,7 +35,7 @@ public struct MapCanvasView: View {
                     store.recomputeNearestStructures(force: true)
                     store.scheduleBiomeRefresh()
                     if store.viewMode == .isometric25D {
-                        store.scheduleIsometricRender()
+                        store.scheduleVoxelMeshBuild()
                     }
                 }
                 .onChange(of: geo.size) { _, newSize in
@@ -49,7 +63,7 @@ public struct MapCanvasView: View {
                                     )
                                     store.cameraX = start.x + dx
                                     store.cameraZ = start.z + dz
-                                    store.scheduleIsometricRender()
+                                    store.scheduleVoxelMeshBuild()
                                 }
                             }
                         }
@@ -74,7 +88,7 @@ public struct MapCanvasView: View {
                             magnifyStartZoom = nil
                             store.scheduleBiomeRefresh()
                             if store.viewMode == .isometric25D {
-                                store.scheduleIsometricRender()
+                                store.scheduleVoxelMeshBuild()
                             }
                         }
                 )
@@ -252,15 +266,8 @@ public struct MapCanvasView: View {
         case .topDown2D:
             drawTopDownTerrain(in: &context, size: size, viewport: viewport)
         case .isometric25D:
-            let bgColor: Color = switch store.selectedDimension {
-            case .overworld: Color(red: 0.07, green: 0.10, blue: 0.14)
-            case .nether: Color(red: 0.15, green: 0.06, blue: 0.06)
-            case .end: Color(red: 0.08, green: 0.06, blue: 0.13)
-            }
-            context.fill(Path(viewport), with: .color(bgColor))
-            if let isoImage = store.isoImage {
-                context.draw(Image(decorative: isoImage, scale: 1.0), in: viewport)
-            }
+            // Terrain and water are rendered hardware-accelerated by MetalIsometricView underneath
+            break
         }
 
         // Nearest structure dashed guides & pins
@@ -282,21 +289,22 @@ public struct MapCanvasView: View {
         context.fill(Path(viewport), with: .color(bgColor))
 
         // 2. Predicted biome backdrop for unexplored areas (translucent)
-        let regionWorldSize = Double(RegionSurface.size)
+        let biomeWorldSize = Double(store.biomeTileWorldSize)
         context.drawLayer { layer in
             layer.opacity = 0.42
             for (coord, tileImage) in store.biomeTiles {
-                let worldX = Double(coord.rx) * regionWorldSize
-                let worldZ = Double(coord.rz) * regionWorldSize
+                let worldX = Double(coord.rx) * biomeWorldSize
+                let worldZ = Double(coord.rz) * biomeWorldSize
                 let topLeft = projectPoint(x: worldX, y: 64, z: worldZ, size: size)
-                let screenDim = regionWorldSize * store.zoom
+                let screenDim = biomeWorldSize * store.zoom
                 let rect = CGRect(x: topLeft.x, y: topLeft.y, width: screenDim, height: screenDim)
                 if !rect.intersects(viewport) { continue }
                 layer.draw(Image(decorative: tileImage, scale: 1.0), in: rect)
             }
         }
 
-        // 3. Explored Anvil regions (opaque)
+        // 3. Explored Anvil / Pump regions (opaque)
+        let regionWorldSize = Double(RegionSurface.size)
         for region in store.regions.values {
             let worldX = Double(region.coord.rx) * regionWorldSize
             let worldZ = Double(region.coord.rz) * regionWorldSize

@@ -143,12 +143,16 @@ public struct SeedBiomeGenerator: Sendable {
         }
     }
 
-    /// Renders a 512x512 world-block region as a 128x128 shaded predicted biome & bathymetry tile.
-    public func renderBiomeTile(coord: RegionCoord, dimension: Dimension) -> CGImage? {
+    /// Renders a `tileWorldSize x tileWorldSize` world-block area as a 128x128 shaded predicted biome & bathymetry tile.
+    public func renderBiomeTile(
+        coord: RegionCoord,
+        dimension: Dimension,
+        tileWorldSize: Int = RegionSurface.size
+    ) -> CGImage? {
         let tilePixels = 128
-        let blocksPerPixel = RegionSurface.size / tilePixels // 4 blocks per pixel
-        let originX = coord.rx * RegionSurface.size
-        let originZ = coord.rz * RegionSurface.size
+        let blocksPerPixel = max(1, tileWorldSize / tilePixels)
+        let originX = coord.rx * tileWorldSize
+        let originZ = coord.rz * tileWorldSize
 
         // Precompute heights (including ocean bathymetry) for northwest relief shading
         var heights = [Double](repeating: 0, count: tilePixels * tilePixels)
@@ -334,24 +338,26 @@ public actor BiomeTileCache {
     private struct Key: Hashable {
         let seed: Int64
         let dimension: Dimension
+        let tileWorldSize: Int
         let coord: RegionCoord
     }
 
     private var cache: [Key: CGImage] = [:]
-    private let maxEntries = 256
+    private let maxEntries = 512
 
     public init() {}
 
     public func tiles(
         seed: Int64,
         dimension: Dimension,
-        coords: [RegionCoord]
+        coords: [RegionCoord],
+        tileWorldSize: Int = RegionSurface.size
     ) async -> [RegionCoord: CGImage] {
         var result: [RegionCoord: CGImage] = [:]
         var missing: [RegionCoord] = []
 
         for coord in coords {
-            let key = Key(seed: seed, dimension: dimension, coord: coord)
+            let key = Key(seed: seed, dimension: dimension, tileWorldSize: tileWorldSize, coord: coord)
             if let existing = cache[key] {
                 result[coord] = existing
             } else {
@@ -364,7 +370,11 @@ public actor BiomeTileCache {
             let generated: [(RegionCoord, CGImage)] = await withTaskGroup(of: (RegionCoord, CGImage)?.self) { group in
                 for coord in missing {
                     group.addTask {
-                        guard let img = generator.renderBiomeTile(coord: coord, dimension: dimension) else { return nil }
+                        guard let img = generator.renderBiomeTile(
+                            coord: coord,
+                            dimension: dimension,
+                            tileWorldSize: tileWorldSize
+                        ) else { return nil }
                         return (coord, img)
                     }
                 }
@@ -379,7 +389,7 @@ public actor BiomeTileCache {
                 cache.removeAll(keepingCapacity: true)
             }
             for (coord, img) in generated {
-                cache[Key(seed: seed, dimension: dimension, coord: coord)] = img
+                cache[Key(seed: seed, dimension: dimension, tileWorldSize: tileWorldSize, coord: coord)] = img
                 result[coord] = img
             }
         }

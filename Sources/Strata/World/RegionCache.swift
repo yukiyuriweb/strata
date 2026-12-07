@@ -66,7 +66,13 @@ public actor RegionCache {
                 for (coord, url, modDate) in pending {
                     let sliceY = maxY
                     group.addTask {
-                        guard let surface = AnvilParser.parseRegion(url: url, coord: coord, modifiedAt: modDate, maxY: sliceY),
+                        let surface: RegionSurface?
+                        if url.pathExtension == "pump" {
+                            surface = PumpParser.parseRegionSurface(url: url, coord: coord, modifiedAt: modDate, maxY: sliceY)
+                        } else {
+                            surface = AnvilParser.parseRegion(url: url, coord: coord, modifiedAt: modDate, maxY: sliceY)
+                        }
+                        guard let surface,
                               surface.chunkCount > 0,
                               let image = surface.renderCGImage()
                         else { return nil }

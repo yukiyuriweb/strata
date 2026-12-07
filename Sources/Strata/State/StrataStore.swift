@@ -5,7 +5,10 @@ import Observation
 @MainActor
 @Observable
 public final class StrataStore {
-    public static let defaultFallbackWorldPath = "/Users/yuki/foundry/pumpkin-server/world"
+    public static let defaultFallbackWorldCandidates = [
+        "/Users/yuki/foundry/pumpkin-server/JOIN THIS WORLD",
+        "/Users/yuki/foundry/pumpkin-server/world",
+    ]
 
     public var liveState: LiveState?
     public var liveStateLastUpdated: Date?
@@ -19,23 +22,20 @@ public final class StrataStore {
     public var worldMetadata: WorldMetadata?
     public var regions: [RegionCoord: RenderedRegion] = [:]
     public var biomeTiles: [RegionCoord: CGImage] = [:]
-    public var isoImage: CGImage?
+    public var biomeTileWorldSize: Int = RegionSurface.size
+    public var voxelChunkMeshes: [ChunkCoord: ChunkMeshData] = [:]
+    public var voxelCacheEpoch: Int = 0
+    public var voxelMeshRevision: Int = 0
 
     public var viewMode: MapViewMode = .topDown2D {
         didSet {
             if oldValue != viewMode, viewMode == .isometric25D {
-                scheduleIsometricRender()
+                scheduleVoxelMeshBuild()
             }
         }
     }
 
-    public var isoRotation: IsometricRotation = .northEast {
-        didSet {
-            if oldValue != isoRotation, viewMode == .isometric25D {
-                scheduleIsometricRender()
-            }
-        }
-    }
+    public var isoRotation: IsometricRotation = .northEast
 
     public var sliceMaxY: Int = 320 {
         didSet {
@@ -95,10 +95,12 @@ public final class StrataStore {
     private var livePollTask: Task<Void, Never>?
     private var regionPollTask: Task<Void, Never>?
     private var biomeTask: Task<Void, Never>?
-    private var isoRenderTask: Task<Void, Never>?
+    private var voxelMeshTask: Task<Void, Never>?
     private var sliceRefreshTask: Task<Void, Never>?
     private var lastLiveModDate: Date?
     private var lastLoadedWorldPath: String?
+    private var didAutoCenterOnExploredRegion: Bool = false
+    private var lastVoxelCacheContext: (path: String, dim: Dimension, maxY: Int, seed: Int64?)?
     private var lastStructureOrigin: (seed: Int64, dim: Dimension, x: Int, z: Int, mask: Set<StructureCategory>)?
 
     public init() {}
@@ -110,8 +112,10 @@ public final class StrataStore {
         if let path = liveState?.worldPath, !path.isEmpty {
             return path
         }
-        if FileManager.default.fileExists(atPath: Self.defaultFallbackWorldPath) {
-            return Self.defaultFallbackWorldPath
+        for candidate in Self.defaultFallbackWorldCandidates {
+            if FileManager.default.fileExists(atPath: candidate) {
+                return candidate
+            }
         }
         return ""
     }
@@ -176,8 +180,8 @@ public final class StrataStore {
         regionPollTask = nil
         biomeTask?.cancel()
         biomeTask = nil
-        isoRenderTask?.cancel()
-        isoRenderTask = nil
+        voxelMeshTask?.cancel()
+        voxelMeshTask = nil
         sliceRefreshTask?.cancel()
         sliceRefreshTask = nil
     }
@@ -226,7 +230,7 @@ public final class StrataStore {
         recomputeNearestStructures()
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
@@ -238,11 +242,15 @@ public final class StrataStore {
         }
         if path != lastLoadedWorldPath {
             lastLoadedWorldPath = path
+            didAutoCenterOnExploredRegion = false
             worldMetadata = WorldMetadata.load(from: URL(fileURLWithPath: path))
             recomputeNearestStructures()
             Task {
                 await refreshRegionsNow()
                 await refreshBiomeTilesIfNeeded()
+                if viewMode == .isometric25D {
+                    scheduleVoxelMeshBuild(resetCache: true)
+                }
             }
         }
     }
@@ -259,14 +267,24 @@ public final class StrataStore {
         )
         let updated = await regionCache.refresh(regionDirectory: regionDir, maxY: sliceMaxY)
         regions = updated
+
+        // On first load of a world with explored regions, center on the densest explored region if not following a player
+        if !didAutoCenterOnExploredRegion, !isFollowing, let densest = updated.values.max(by: { $0.chunkCount < $1.chunkCount }) {
+            didAutoCenterOnExploredRegion = true
+            cameraX = Double(densest.coord.rx * RegionSurface.size + RegionSurface.size / 2)
+            cameraZ = Double(densest.coord.rz * RegionSurface.size + RegionSurface.size / 2)
+            recomputeNearestStructures(force: true)
+            scheduleBiomeRefresh()
+        }
+
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
     public func scheduleSliceRefresh() {
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild(resetCache: true)
         }
         sliceRefreshTask?.cancel()
         sliceRefreshTask = Task { [weak self] in
@@ -276,26 +294,105 @@ public final class StrataStore {
         }
     }
 
-    public func scheduleIsometricRender() {
+    private var adaptiveVoxelChunkRadius: Int {
+        if zoom >= 4.0 { return 5 }
+        if zoom >= 2.0 { return 7 }
+        if zoom >= 1.0 { return 9 }
+        return 12
+    }
+
+    public func scheduleVoxelMeshBuild(resetCache: Bool = false) {
         guard viewMode == .isometric25D else { return }
-        let input = IsometricRenderer.RenderInput(
-            viewportSize: viewportSize,
-            cameraX: cameraX,
-            cameraZ: cameraZ,
-            zoom: zoom,
-            rotation: isoRotation,
-            maxY: sliceMaxY,
-            dimension: selectedDimension,
-            seed: effectiveSeed,
-            regions: regions
-        )
-        isoRenderTask?.cancel()
-        isoRenderTask = Task { [weak self] in
-            let rendered = await Task.detached(priority: .userInitiated) {
-                IsometricRenderer.render(input: input)
-            }.value
-            guard !Task.isCancelled else { return }
-            self?.isoImage = rendered
+        let path = effectiveWorldPath
+        let dim = selectedDimension
+        let maxY = sliceMaxY
+        let seed = effectiveSeed
+        let camX = cameraX
+        let camZ = cameraZ
+        let centerCX = Int(floor(camX / 16.0))
+        let centerCZ = Int(floor(camZ / 16.0))
+        let radius = adaptiveVoxelChunkRadius
+
+        let contextChanged = lastVoxelCacheContext.map {
+            $0.path != path || $0.dim != dim || $0.maxY != maxY || $0.seed != seed
+        } ?? true
+
+        if resetCache || contextChanged {
+            lastVoxelCacheContext = (path, dim, maxY, seed)
+            voxelChunkMeshes.removeAll(keepingCapacity: true)
+            voxelCacheEpoch &+= 1
+            voxelMeshRevision &+= 1
+        }
+
+        // Collect only missing chunks around camera, ordered nearest-first
+        var missing: [ChunkCoord] = []
+        missing.reserveCapacity((radius * 2 + 1) * (radius * 2 + 1))
+        for dz in -radius...radius {
+            for dx in -radius...radius {
+                let coord = ChunkCoord(cx: centerCX + dx, cz: centerCZ + dz)
+                if voxelChunkMeshes[coord] == nil {
+                    missing.append(coord)
+                }
+            }
+        }
+        guard !missing.isEmpty else { return }
+
+        missing.sort { lhs, rhs in
+            let dl = (lhs.cx - centerCX) * (lhs.cx - centerCX) + (lhs.cz - centerCZ) * (lhs.cz - centerCZ)
+            let dr = (rhs.cx - centerCX) * (rhs.cx - centerCX) + (rhs.cz - centerCZ) * (rhs.cz - centerCZ)
+            return dl < dr
+        }
+
+        let regionDir: URL? = path.isEmpty
+            ? nil
+            : WorldMetadata.regionDirectory(worldURL: URL(fileURLWithPath: path), dimension: dim)
+        let targetEpoch = voxelCacheEpoch
+        let batchSize = 20
+        let maxCachedChunks = 640
+
+        voxelMeshTask?.cancel()
+        voxelMeshTask = Task { [weak self] in
+            var index = 0
+            while index < missing.count {
+                if Task.isCancelled { return }
+                let end = min(index + batchSize, missing.count)
+                let batch = Array(missing[index..<end])
+                index = end
+
+                let built = await Task.detached(priority: .userInitiated) {
+                    VoxelMeshBuilder.buildChunkMeshes(
+                        coords: batch,
+                        regionDirectory: regionDir,
+                        maxY: maxY,
+                        dimension: dim,
+                        seed: seed
+                    )
+                }.value
+
+                if Task.isCancelled { return }
+                guard let self, self.voxelCacheEpoch == targetEpoch else { return }
+
+                for (coord, mesh) in built {
+                    self.voxelChunkMeshes[coord] = mesh
+                }
+
+                // Evict farthest chunks if cache grows past budget
+                if self.voxelChunkMeshes.count > maxCachedChunks {
+                    let curCX = Int(floor(self.cameraX / 16.0))
+                    let curCZ = Int(floor(self.cameraZ / 16.0))
+                    let sortedKeys = self.voxelChunkMeshes.keys.sorted { a, b in
+                        let da = (a.cx - curCX) * (a.cx - curCX) + (a.cz - curCZ) * (a.cz - curCZ)
+                        let db = (b.cx - curCX) * (b.cx - curCX) + (b.cz - curCZ) * (b.cz - curCZ)
+                        return da > db
+                    }
+                    let toRemove = self.voxelChunkMeshes.count - maxCachedChunks
+                    for k in sortedKeys.prefix(toRemove) {
+                        self.voxelChunkMeshes.removeValue(forKey: k)
+                    }
+                }
+
+                self.voxelMeshRevision &+= 1
+            }
         }
     }
 
@@ -312,9 +409,6 @@ public final class StrataStore {
         if abs(viewportSize.width - size.width) > 4 || abs(viewportSize.height - size.height) > 4 {
             viewportSize = size
             scheduleBiomeRefresh()
-            if viewMode == .isometric25D {
-                scheduleIsometricRender()
-            }
         }
     }
 
@@ -331,17 +425,20 @@ public final class StrataStore {
             return
         }
 
+        // Switch to coarser 2048-block tiles when zoomed far out so the entire viewport stays filled
+        let tileWorldSize = zoom < 0.45 ? (RegionSurface.size * 4) : RegionSurface.size
+        let tileSizeD = Double(tileWorldSize)
+
         let halfW = (viewportSize.width * 0.5) / max(zoom, 0.15)
         let halfH = (viewportSize.height * 0.5) / max(zoom, 0.15)
-        let minRX = Int(floor((cameraX - halfW) / 512.0)) - 1
-        let maxRX = Int(floor((cameraX + halfW) / 512.0)) + 1
-        let minRZ = Int(floor((cameraZ - halfH) / 512.0)) - 1
-        let maxRZ = Int(floor((cameraZ + halfH) / 512.0)) + 1
+        let minRX = Int(floor((cameraX - halfW) / tileSizeD)) - 1
+        let maxRX = Int(floor((cameraX + halfW) / tileSizeD)) + 1
+        let minRZ = Int(floor((cameraZ - halfH) / tileSizeD)) - 1
+        let maxRZ = Int(floor((cameraZ + halfH) / tileSizeD)) + 1
 
-        // Cap visible tile count when zoomed very far out
         let spanX = maxRX - minRX + 1
         let spanZ = maxRZ - minRZ + 1
-        guard spanX * spanZ <= 100 else { return }
+        guard spanX * spanZ <= 256 else { return }
 
         var coords: [RegionCoord] = []
         coords.reserveCapacity(spanX * spanZ)
@@ -352,8 +449,14 @@ public final class StrataStore {
         }
 
         let dim = selectedDimension
-        let tiles = await biomeTileCache.tiles(seed: seed, dimension: dim, coords: coords)
+        let tiles = await biomeTileCache.tiles(
+            seed: seed,
+            dimension: dim,
+            coords: coords,
+            tileWorldSize: tileWorldSize
+        )
         guard !Task.isCancelled, selectedDimension == dim else { return }
+        biomeTileWorldSize = tileWorldSize
         biomeTiles = tiles
     }
 
@@ -399,7 +502,7 @@ public final class StrataStore {
         cameraZ = Double(structure.z)
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
@@ -407,7 +510,7 @@ public final class StrataStore {
         recomputeNearestStructures()
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
@@ -457,7 +560,7 @@ public final class StrataStore {
         recomputeNearestStructures()
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
@@ -472,7 +575,7 @@ public final class StrataStore {
         recomputeNearestStructures()
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
@@ -483,7 +586,7 @@ public final class StrataStore {
         recomputeNearestStructures()
         scheduleBiomeRefresh()
         if viewMode == .isometric25D {
-            scheduleIsometricRender()
+            scheduleVoxelMeshBuild()
         }
     }
 
