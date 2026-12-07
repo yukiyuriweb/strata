@@ -1,0 +1,18 @@
+[package]
+name = "pumpkin-tracker-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PumpkinMC plugin that atomically exports online player and world state to JSON for Strata."
+
+[lib]
+name = "pumpkin_tracker_plugin"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "pumpkin-tracker-smoke"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true

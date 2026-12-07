@@ -1,0 +1,8 @@
+.DS_Store
+.build/
+.swiftpm/
+build/
+*.xcodeproj
+pumpkin-tracker-plugin/target/
+__pycache__/
+*.pyc
